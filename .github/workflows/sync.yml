@@ -1,0 +1,91 @@
+name: Sync and Publish
+
+on:
+  schedule:
+    - cron: "30 5 * * *" # after the nightly rebase and release of awinterstein/habitica
+  push:
+    branches:
+      - self-host
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  Sync:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1000
+          # GITHUB_TOKEN cannot push changes of upstream to .github/workflows, a deploy key can
+          ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+      - name: Rebase on awinterstein/habitica
+        # awinterstein/habitica rebases self-host on every release of HabitRPG/habitica,
+        # so only the commits of this fork are moved: the ones on top of the upstream tip
+        # recorded in the upstream-base branch (or, without it, on top of the last commit
+        # whose subject upstream still has).
+        run: |
+          set -ex
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "GitHub Actions"
+          git fetch https://github.com/awinterstein/habitica.git self-host
+          UPSTREAM=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$UPSTREAM" HEAD; then
+            git push origin "+$UPSTREAM:refs/heads/upstream-base"
+            exit 0
+          fi
+          BASE=
+          if git fetch origin upstream-base && git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            BASE=$(git rev-parse FETCH_HEAD)
+          else
+            MERGE_BASE=$(git merge-base "$UPSTREAM" HEAD)
+            BASE=$MERGE_BASE
+            git log --format=%s "$MERGE_BASE..$UPSTREAM" > "$RUNNER_TEMP/upstream-subjects"
+            for COMMIT in $(git rev-list --reverse "$MERGE_BASE..HEAD"); do
+              if grep -qxF "$(git log -1 --format=%s "$COMMIT")" "$RUNNER_TEMP/upstream-subjects"; then
+                BASE=$COMMIT
+              fi
+            done
+          fi
+          echo "Commits of this fork:"
+          git log --oneline "$BASE..HEAD"
+          if ! git rebase --onto "$UPSTREAM" "$BASE"; then
+            git rebase --abort
+            echo "::error::The commits of this fork do not apply on awinterstein/habitica $UPSTREAM, rebase them by hand"
+            exit 1
+          fi
+          git push --atomic --force-with-lease=self-host origin HEAD:self-host "+$UPSTREAM:refs/heads/upstream-base"
+
+  Publish:
+    # The rebase is pushed with a deploy key, so its push triggers this job
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: self-host
+          submodules: true
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build and Push Server
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: server
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/habitica-server:latest
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
